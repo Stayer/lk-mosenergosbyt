@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import re
+import weakref
 from datetime import timedelta
 from typing import (
     Any,
@@ -20,6 +21,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_TYPE, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.entity_platform import EntityPlatform
+from homeassistant.helpers.importlib import async_import_module
 from homeassistant.core import HomeAssistant
 
 from custom_components.lkcomu_interrao.const import DOMAIN
@@ -60,10 +62,11 @@ def _find_existing_entry(
             return config_entry
 
 
-def import_api_cls(type_: str) -> Type["BaseEnergosbytAPI"]:
-    return __import__(
-        "inter_rao_energosbyt.api." + type_, globals(), locals(), ("API",)
-    ).API
+async def async_import_api_cls(
+    hass: HomeAssistant, type_: str
+) -> Type["BaseEnergosbytAPI"]:
+    module = await async_import_module(hass, f"inter_rao_energosbyt.api.{type_}")
+    return module.API
 
 
 _RE_USERNAME_MASK = re.compile(r"^(\W*)(.).*(.)$")
@@ -156,6 +159,9 @@ _T = TypeVar("_T")
 _RT = TypeVar("_RT")
 
 
+_AUTH_LOCKS: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
 async def with_auto_auth(
     api: "BaseEnergosbytAPI",
     async_getter: Callable[..., Coroutine[Any, Any, _RT]],
@@ -165,5 +171,18 @@ async def with_auto_auth(
     try:
         return await async_getter(*args, **kwargs)
     except EnergosbytException:
-        await api.async_authenticate()
-        return await async_getter(*args, **kwargs)
+        pass  # Retry under a lock to avoid concurrent re-authentication.
+
+    try:
+        lock = _AUTH_LOCKS[api]
+    except KeyError:
+        lock = asyncio.Lock()
+        _AUTH_LOCKS[api] = lock
+
+    async with lock:
+        # Another entity may have re-authenticated while this one waited.
+        try:
+            return await async_getter(*args, **kwargs)
+        except EnergosbytException:
+            await api.async_authenticate()
+            return await async_getter(*args, **kwargs)
